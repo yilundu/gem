@@ -3,7 +3,7 @@ import sys
 import os
 sys.path.append( os.path.dirname( os.path.dirname( os.path.abspath(__file__) ) ) )
 
-import dataio, meta_modules, summaries, loss_functions, modules, training, config
+import dataio, meta_modules, summaries, loss_functions, modules, training, config, device_utils
 import torch.distributed as dist
 
 import high_level_models
@@ -43,7 +43,18 @@ p.add_argument('--pretrain', action='store_true')
 p.add_argument('--type', type=str, default='linear_lle',
                help='type of loss on latents')
 
-p.add_argument('--checkpoint_path', default=None, help='Checkpoint to trained model.')
+p.add_argument('--checkpoint_path', default=None, help='Checkpoint to trained model (loads weights only, for backward compatibility).')
+
+# Checkpoint resuming options
+p.add_argument('--resume', dest='auto_resume', action='store_true', default=True,
+               help='Automatically resume from latest checkpoint if available (default: True)')
+p.add_argument('--no-resume', dest='auto_resume', action='store_false',
+               help='Do not automatically resume from checkpoint')
+p.add_argument('--resume_from', type=str, default=None,
+               help='Specify checkpoint path to resume from (overrides auto-resume)')
+p.add_argument('--start_fresh', action='store_true',
+               help='Ignore existing checkpoints and start training from scratch')
+
 opt = p.parse_args()
 
 
@@ -62,12 +73,13 @@ def multigpu_train(gpu, opt):
     train_loader = DataLoader(train_generalization_dataset, shuffle=True, batch_size=opt.batch_size, pin_memory=True,
                               num_workers=2)
 
-    torch.cuda.set_device(gpu)
+    device = device_utils.set_device(gpu)
     model = high_level_models.SirenImplicitGAN(num_items=len(train_generalization_dataset), hidden_layers=3, hidden_features=256,
-                                               in_features=3, out_features=1, amortized=False, latent_dim=1024, sigmoid_output=True, manifold_dim=10, type=opt.type, pos_encode=True).cuda()
+                                               in_features=3, out_features=1, amortized=False, latent_dim=1024, sigmoid_output=True, manifold_dim=10, type=opt.type, pos_encode=True).to(device)
 
     if opt.checkpoint_path is not None:
-        model.load_state_dict(torch.load(opt.checkpoint_path, map_location="cpu")['model_dict'])
+        # Load checkpoint (weights_only=False needed for loading checkpoint dicts)
+        model.load_state_dict(torch.load(opt.checkpoint_path, map_location="cpu", weights_only=False)['model_dict'])
 
     if opt.gpus > 1:
         sync_model(model)
@@ -86,10 +98,26 @@ def multigpu_train(gpu, opt):
     elif opt.type == "none":
         loss_fn = loss_functions.occupancy
 
+    # Handle checkpoint resuming options
+    resume_checkpoint = opt.resume_from
+    auto_resume = opt.auto_resume and not opt.start_fresh
+
+    # Display resume configuration
+    if gpu == 0:
+        if opt.start_fresh:
+            print("[Training] Starting fresh training (ignoring existing checkpoints)")
+        elif resume_checkpoint:
+            print(f"[Training] Will attempt to resume from: {resume_checkpoint}")
+        elif auto_resume:
+            print("[Training] Auto-resume enabled (will resume from latest checkpoint if available)")
+        else:
+            print("[Training] Auto-resume disabled")
+
     training.train(model=model, ema_model=ema_model, train_dataloader=train_loader, val_dataloader=None, epochs=opt.num_epochs,
                    lr=opt.lr, steps_til_summary=opt.steps_til_summary, epochs_til_checkpoint=opt.epochs_til_ckpt,
                    model_dir=root_path, loss_fn=loss_fn, iters_til_checkpoint=opt.iters_til_ckpt, summary_fn=summary_fn,
-                   clip_grad=False, val_loss_fn=val_loss_fn, overwrite=True, gpus=opt.gpus, rank=gpu)
+                   clip_grad=False, val_loss_fn=val_loss_fn, overwrite=True, gpus=opt.gpus, rank=gpu, device=device,
+                   resume_from_checkpoint=resume_checkpoint, auto_resume=auto_resume)
 
 
 if __name__ == "__main__":
